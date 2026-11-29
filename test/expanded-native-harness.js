@@ -91,6 +91,7 @@ function windows() {
     }
     setMinimumSize(w, h) { this.native(); this.minimum = [w, h]; }
     setMaximumSize(w, h) { this.native(); this.maximum = [w, h]; }
+    hookWindowMessage() { this.native(); }
     setAlwaysOnTop() { this.native(); }
     setFocusable() { this.native(); }
     setSkipTaskbar() { this.native(); }
@@ -118,8 +119,8 @@ export function nativeHarness(patches = { today: { visible: true, bounds: POSITI
   const screen = new EventEmitter();
   let areas = options.areas || [PRIMARY];
   let cursor = { x: 0, y: 0 };
-  screen.getAllDisplays = () => areas.map((workArea) => ({ workArea }));
-  screen.getPrimaryDisplay = () => ({ workArea: areas[0] });
+  screen.getAllDisplays = () => areas.map((workArea, index) => ({ id: index + 1, scaleFactor: 1, workArea }));
+  screen.getPrimaryDisplay = () => screen.getAllDisplays()[0];
   screen.getCursorScreenPoint = () => cursor;
   const data = structuredClone(DEFAULTS);
   data.mode = "normal";

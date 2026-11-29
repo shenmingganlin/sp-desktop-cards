@@ -33,6 +33,8 @@ export async function cardsHost({
       this.focused = false;
       this.desktopAttached = false;
       this.webContents = new EventEmitter();
+      this.webContents.zoomFactor = 1;
+      this.webContents.setZoomFactor = (value) => { this.webContents.zoomFactor = value; };
       this.webContents.setWindowOpenHandler = () => {};
       this.webContents.isLoading = () => false;
       this.webContents.send = () => {};
@@ -47,6 +49,7 @@ export async function cardsHost({
     getOpacity() { return this.opacity; }
     setMinimumSize() {}
     setMaximumSize() {}
+    hookWindowMessage(message, callback) { this.on(`native:${message}`, callback); }
     setAlwaysOnTop() {}
     setFocusable(value) {
       this.focusable = value;

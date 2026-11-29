@@ -280,6 +280,7 @@ test("回归：隐藏最后一张卡片后，状态回调能看到已无可见�
       getBounds() { return { ...this.bounds }; }
       setMinimumSize() {}
       setMaximumSize() {}
+      hookWindowMessage() {}
       setAlwaysOnTop() {}
       setFocusable() {}
       setSkipTaskbar() {}

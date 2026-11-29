@@ -7,7 +7,7 @@
 import { BrowserWindow, screen } from "electron";
 import * as desktop from "./desktop.js";
 import { CARD_SIZE, CARD_TYPES } from "./settings.js";
-import { boundingBox, defaultSpot, followResize, groupOf, isOnScreen, resizeRect, snapMove } from "./snap.js";
+import { boundingBox, defaultSpot, fitCardLayout, followResize, groupOf, isOnScreen, resizeRect, snapMove } from "./snap.js";
 import { backgroundOf } from "./theme.js";
 import { windowAlive } from "./win.js";
 
@@ -37,6 +37,7 @@ const INPUT_CHECK_MS = 500;
 const SETTLE_MS = 16; // 桌面层多久校一次；16ms 约一帧，点桌面把卡片带起来也看不出来
 const FADE_MS = 140; // 显示/隐藏的淡入淡出时长
 const DISPLAY_SETTLE_MS = 150;
+const WM_DPICHANGED = 0x02e0;
 const BOUNDS_TOLERANCE = 4;
 const MAX_SIZE = 10000;
 
@@ -45,7 +46,12 @@ const MAX_SIZE = 10000;
  */
 export function createCards({ settings, preload, page, icon, onChange = () => {}, onGroupDrag = () => {}, themeId = () => "dark" }) {
   const wins = new Map(); // type → BrowserWindow
-  const layout = new Map(); // type → 应用最后设置的逻辑外框
+  const layout = new Map(); // type → 当前工作区中的外框；用户布局另外存在设置里
+  const windowSizing = new Map(); // type → 已应用的缩放比例和折叠状态
+  let displays = [];
+  let primaryDisplay;
+  let referenceScale;
+  let projection = { x: 0, y: 0, zoom: 1 };
   const closing = new Set(); // 主动关掉的卡片，关掉后不要重建
   const attending = new Set(); // 番茄钟到点时临时浮到最上面的卡片
   const typing = new Set(); // 正在其中打字的卡片（快速新建）；桌面模式下唯一允许激活的情形
@@ -65,7 +71,7 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
   // 嵌入桌面时 Explorer 重启会把挂在桌面下面的卡片窗口连带销毁，正是这条路径。
   const usable = (w) => windowAlive(w);
   const alive = () => [...wins].filter(([, w]) => usable(w));
-  const workAreas = () => screen.getAllDisplays().map((d) => d.workArea);
+  const workAreas = () => displays.map((d) => d.workArea);
   /** 可见卡片的外框，exclude 除外。 */
   const rects = (exclude) => new Map(alive().filter(([t, w]) => t !== exclude && w.isVisible()).map(([t]) => [t, boundsOf(t)]));
   const mode = () => {
@@ -87,15 +93,52 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     return layout.get(type);
   }
 
+  function cardBounds(type, r, collapsed, zoom = 1) {
+    return {
+      x: Math.round(r.x), y: Math.round(r.y),
+      width: Math.max(Math.round(MIN_SIZE[type].width * zoom), Math.min(Math.round(MAX_SIZE * zoom), Math.round(r.width))),
+      height: collapsed ? Math.round(HEADER_HEIGHT * zoom)
+        : Math.max(Math.round(MIN_SIZE[type].height * zoom), Math.min(Math.round(MAX_SIZE * zoom), Math.round(r.height))),
+    };
+  }
+
+  function project(r) {
+    const { x, y, zoom } = projection;
+    return {
+      x: Math.round(x + (r.x - x) * zoom), y: Math.round(y + (r.y - y) * zoom),
+      width: Math.round(r.width * zoom), height: Math.round(r.height * zoom),
+    };
+  }
+
+  function savedPosition(r) {
+    const { x, y, zoom } = projection;
+    return { x: Math.round(x + (r.x - x) / zoom), y: Math.round(y + (r.y - y) / zoom) };
+  }
+
   function place(type, r) {
     const w = wins.get(type);
-    const min = MIN_SIZE[type];
-    const target = {
-      x: Math.round(r.x), y: Math.round(r.y),
-      width: Math.max(min.width, Math.min(MAX_SIZE, Math.round(r.width))),
-      height: settings.get().cards[type].collapsed ? HEADER_HEIGHT : Math.max(min.height, Math.min(MAX_SIZE, Math.round(r.height))),
-    };
-    quietly(() => w.setBounds(target));
+    const { zoom } = projection;
+    const { collapsed } = settings.get().cards[type];
+    const target = cardBounds(type, r, collapsed, zoom);
+    const previous = windowSizing.get(type);
+    quietly(() => {
+      if (previous?.zoom !== zoom || previous?.collapsed !== collapsed) {
+        const min = MIN_SIZE[type];
+        const width = Math.round(min.width * zoom);
+        const max = Math.round(MAX_SIZE * zoom);
+        const header = Math.round(HEADER_HEIGHT * zoom);
+        if (collapsed) {
+          w.setMinimumSize(width, header);
+          w.setMaximumSize(max, header);
+        } else {
+          w.setMaximumSize(max, max);
+          w.setMinimumSize(width, Math.round(min.height * zoom));
+        }
+        if ((previous?.zoom ?? 1) !== zoom) w.webContents.setZoomFactor(zoom);
+        windowSizing.set(type, { zoom, collapsed });
+      }
+      w.setBounds(target);
+    });
     layout.set(type, target);
   }
 
@@ -104,37 +147,42 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     return Object.keys(target).every((key) => Math.abs(actual[key] - target[key]) <= BOUNDS_TOLERANCE);
   }
 
-  /** 记下卡片位置。折叠时只记位置和宽度，展开高度保持原值。 */
-  function remember(type) {
-    const w = wins.get(type);
-    if (!usable(w)) return;
+  /** 只保存用户手势造成的变化，屏幕适配的平移和缩放不写回设置。 */
+  function remember(type, before, dropped = false) {
     const b = boundsOf(type);
+    if (!b || ["x", "y", "width", "height"].every((key) => b[key] === before[key])) return;
     const c = settings.get().cards[type];
-    const height = c.collapsed ? c.bounds?.height ?? CARD_SIZE[type].height : b.height;
-    settings.updateCard(type, { bounds: { ...b, height } });
+    const base = cardBounds(type, c.bounds, false);
+    const delta = (key) => Math.round((b[key] - before[key]) / projection.zoom);
+    const position = dropped ? savedPosition(b) : { x: base.x + delta("x"), y: base.y + delta("y") };
+    const height = c.collapsed ? base.height : base.height + delta("height");
+    const next = cardBounds(type, { ...position, width: base.width + delta("width"), height }, false);
+    settings.updateCard(type, { bounds: next });
   }
 
-  function shiftBy(moves, persist = true) {
+  function shiftBy(moves) {
     for (const [t, { dx, dy }] of moves) {
       if (!usable(wins.get(t))) continue;
       const b = boundsOf(t);
       place(t, { ...b, x: b.x + dx, y: b.y + dy });
-      if (persist) remember(t);
     }
   }
 
-  function applyLimits(type) {
-    const w = wins.get(type);
-    const min = MIN_SIZE[type];
-    quietly(() => {
-      if (settings.get().cards[type].collapsed) {
-        w.setMinimumSize(min.width, HEADER_HEIGHT);
-        w.setMaximumSize(MAX_SIZE, HEADER_HEIGHT);
-      } else {
-        w.setMaximumSize(MAX_SIZE, MAX_SIZE);
-        w.setMinimumSize(min.width, min.height);
+  function fitLayout(removed = []) {
+    const areas = workAreas();
+    if (!areas.length) return;
+    const cards = settings.get().cards;
+    const wanted = new Map(alive().filter(([type]) => cards[type].visible).map(([type]) => {
+      const c = cards[type];
+      return [type, project(cardBounds(type, c.bounds, c.collapsed))];
+    }));
+    for (const [type, bounds] of fitCardLayout(wanted, areas, primaryDisplay.workArea, projection.zoom)) {
+      place(type, bounds);
+      const saved = cards[type].bounds;
+      if (removed.some((d) => isOnScreen(saved, [d.workArea])) && !isOnScreen(wanted.get(type), areas)) {
+        settings.updateCard(type, { bounds: { ...saved, ...savedPosition(bounds) } });
       }
-    });
+    }
   }
 
   /**
@@ -290,16 +338,20 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
 
   function initialBounds(type) {
     const c = settings.get().cards[type];
-    let b = c.bounds && isOnScreen(c.bounds, workAreas()) ? c.bounds : null;
-    if (!b) {
-      const size = c.bounds ? { width: c.bounds.width, height: c.bounds.height } : CARD_SIZE[type];
-      b = defaultSpot(size, [...rects(type).values()], screen.getPrimaryDisplay().workArea);
-      settings.updateCard(type, { bounds: b });
-    }
-    return c.collapsed ? { ...b, height: HEADER_HEIGHT } : b;
+    if (c.bounds) return project(cardBounds(type, c.bounds, c.collapsed));
+    const size = CARD_SIZE[type];
+    const { width, height } = project({ x: 0, y: 0, ...size, height: c.collapsed ? HEADER_HEIGHT : size.height });
+    const cards = settings.get().cards;
+    const occupied = alive().filter(([t]) => cards[t].visible).map(([t]) => boundsOf(t));
+    const bounds = defaultSpot({ width, height }, occupied, primaryDisplay.workArea, projection.zoom);
+    settings.updateCard(type, { bounds: { ...savedPosition(bounds), ...size } });
+    return bounds;
   }
 
   function create(type) {
+    dragEnd();
+    resizeEnd();
+    syncDisplays();
     const s = settings.get();
     const bounds = initialBounds(type);
     const w = new BrowserWindow({
@@ -327,14 +379,16 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     w.setMenu(null);
     // 从透明开始，显示的时候再淡进来（见 ready-to-show）
     w.setOpacity(0);
-    applyLimits(type);
-    place(type, bounds);
+    fitLayout();
     applyMode(type);
     // 不挡点击：只加 WS_EX_TRANSPARENT，不动 owner，也不动 WS_EX_NOACTIVATE，
     // 所以桌面层的 Z 序逻辑和「不可激活」都不受影响（0.7.1 实测）。
     w.setIgnoreMouseEvents(s.clickThrough);
 
     w.webContents.on("will-navigate", (e) => e.preventDefault());
+    w.webContents.on("did-finish-load", guard(() => {
+      if (usable(w)) w.webContents.setZoomFactor(projection.zoom);
+    }));
     w.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
     w.webContents.on("render-process-gone", (_event, details) => {
       // 渲染进程崩掉时原生窗口可能还活着；走 closed 的延迟重建，别留下点不动的空白卡片。
@@ -346,10 +400,13 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
       }
     });
     const boundsChanged = () => {
-      if (!applying && wins.get(type) === w && usable(w) && !boundsMatch(w, boundsOf(type))) scheduleDisplayRecovery();
+      const target = boundsOf(type);
+      if (!applying && target && wins.get(type) === w && usable(w) && !boundsMatch(w, target)) scheduleDisplayRecovery();
     };
     w.on("move", boundsChanged);
     w.on("resize", boundsChanged);
+    // 显示器缩放先更新，Windows 可能稍后才让这个窗口应用新 DPI。
+    if (process.platform === "win32") w.hookWindowMessage(WM_DPICHANGED, scheduleDisplayRecovery);
     w.on("blur", () => {
       // 桌面模式下卡片本来就不该被激活，只有快速新建打字时会；失焦就把可激活还回去。
       if (mode() !== "desktop" || !usable(w) || !typing.has(type)) return;
@@ -366,6 +423,7 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
       if (wins.get(type) === w) {
         wins.delete(type);
         layout.delete(type);
+        windowSizing.delete(type);
         // 原生窗口消失后旧手势也结束，不能让重建的窗口接着沿旧快照拖动或缩放。
         if (drag?.start.has(type)) dragEnd();
         if (resizing?.type === type) resizeEnd();
@@ -397,10 +455,10 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
 
   // ── 拖动 ──
   function dragStart(type, alone) {
-    if (drag || settings.get().locked || !usable(wins.get(type))) return;
+    if (drag || resizing || settings.get().locked || !usable(wins.get(type))) return;
     const all = rects();
     if (!all.has(type)) return;
-    const ids = alone ? new Set([type]) : groupOf(all, type);
+    const ids = alone ? new Set([type]) : groupOf(all, type, projection.zoom);
     const start = new Map([...ids].map((t) => [t, all.get(t)]));
     drag = {
       type,
@@ -422,7 +480,7 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     let dy = p.y - drag.cursor.y;
     if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 3) return;
     drag.moved = true;
-    const snap = snapMove({ ...drag.box, x: drag.box.x + dx, y: drag.box.y + dy }, drag.others, workAreas());
+    const snap = snapMove({ ...drag.box, x: drag.box.x + dx, y: drag.box.y + dy }, drag.others, workAreas(), projection.zoom);
     dx += snap.dx;
     dy += snap.dy;
     for (const [t, r] of drag.start) if (usable(wins.get(t))) place(t, { ...r, x: r.x + dx, y: r.y + dy });
@@ -433,7 +491,7 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     clearInterval(drag.timer);
     const { start, moved, type } = drag;
     drag = null;
-    if (moved) for (const t of start.keys()) remember(t);
+    if (moved) for (const [t, before] of start) remember(t, before, true);
     if (moved && start.size > 1) onGroupDrag(type);
   }
 
@@ -450,7 +508,7 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     let e = String(edges ?? "").replace(/[^nsew]/g, "");
     if (settings.get().cards[type].collapsed) e = e.replace(/[ns]/g, ""); // 折叠时只有一条顶栏高，上下不给拉
     if (!e) return;
-    resizing = { type, edges: e, start: boundsOf(type), cursor: screen.getCursorScreenPoint(), timer: setInterval(guard(resizeTick), 16) };
+    resizing = { type, edges: e, start: rects(), cursor: screen.getCursorScreenPoint(), timer: setInterval(guard(resizeTick), 16) };
   }
 
   function resizeTick() {
@@ -459,22 +517,26 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     const p = screen.getCursorScreenPoint();
     const before = boundsOf(resizing.type);
     const others = [...rects(resizing.type)];
-    const next = resizeRect(resizing.start, resizing.edges, p.x - resizing.cursor.x, p.y - resizing.cursor.y, MIN_SIZE[resizing.type], {
+    const min = MIN_SIZE[resizing.type];
+    const { width, height } = project({ x: 0, y: 0, ...min });
+    const next = resizeRect(resizing.start.get(resizing.type), resizing.edges, p.x - resizing.cursor.x, p.y - resizing.cursor.y, { width, height }, {
       others: others.map(([, r]) => r),
       workAreas: workAreas(),
       snap: !desktop.altDown(),
+      zoom: projection.zoom,
     });
     if (before.x === next.x && before.y === next.y && before.width === next.width && before.height === next.height) return;
     place(resizing.type, next);
     // 拼在这条边上的卡片跟着让开或靠拢（一起挪，别每帧写设置）
-    shiftBy(followResize(new Map(others), resizing.type, before, boundsOf(resizing.type)), false);
+    shiftBy(followResize(new Map(others), resizing.type, before, boundsOf(resizing.type), projection.zoom));
   }
 
   function resizeEnd() {
     if (!resizing) return;
     clearInterval(resizing.timer);
+    const { start } = resizing;
     resizing = null;
-    for (const [type] of alive()) remember(type);
+    for (const [type, before] of start) remember(type, before);
   }
 
   // ── 折叠 ──
@@ -482,19 +544,24 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     const w = wins.get(type);
     const c = settings.get().cards[type];
     if (!usable(w) || c.collapsed === collapsed) return;
-    if (!c.collapsed) remember(type); // 先记下展开时的高度
-    const before = boundsOf(type);
-    const others = rects(type);
+    dragEnd();
+    resizeEnd();
+    const cards = settings.get().cards;
+    const before = cardBounds(type, cards[type].bounds, c.collapsed);
+    const after = cardBounds(type, cards[type].bounds, collapsed);
+    const others = new Map([...rects(type)].map(([key]) => [key, cardBounds(key, cards[key].bounds, cards[key].collapsed)]));
     settings.updateCard(type, { collapsed });
-    const height = collapsed ? HEADER_HEIGHT : settings.get().cards[type].bounds?.height ?? CARD_SIZE[type].height;
-    applyLimits(type);
-    place(type, { ...before, height });
-    const after = boundsOf(type);
-    shiftBy(followResize(others, type, before, after));
+    for (const [key, { dx, dy }] of followResize(others, type, before, after)) {
+      const b = cards[key].bounds;
+      settings.updateCard(key, { bounds: { ...b, x: b.x + dx, y: b.y + dy } });
+    }
+    fitLayout();
   }
 
   // ── 显示和隐藏 ──
   function setVisible(type, visible) {
+    dragEnd();
+    resizeEnd();
     settings.updateCard(type, { visible });
     const w = wins.get(type);
     if (visible) closing.delete(type); // 包括全部隐藏中重开：取消主动销毁标记
@@ -505,6 +572,7 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     if (visible) {
       if (!usable(w)) create(type);
       else {
+        fitLayout();
         if (!w.isVisible()) w.setOpacity(0);
         w.showInactive();
         applyMode(type);
@@ -512,7 +580,6 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
         fadeTo(type, settings.get().opacity);
       }
     } else if (usable(w)) {
-      remember(type);
       closing.add(type);
       fadeTo(type, 0, () => {
         if (usable(w)) w.destroy();
@@ -523,9 +590,12 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
   }
 
   function showAll() {
+    dragEnd();
+    resizeEnd();
     hiddenAll = false;
     const cards = settings.get().cards;
     if (!CARD_TYPES.some((t) => cards[t].visible)) settings.updateCard("today", { visible: true });
+    fitLayout();
     for (const type of CARD_TYPES) {
       if (!settings.get().cards[type].visible) continue;
       const w = wins.get(type);
@@ -546,6 +616,7 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
   function hideAll() {
     hiddenAll = true;
     dragEnd();
+    resizeEnd();
     attending.clear();
     typing.clear();
     // 单卡关闭的淡出必须走完 destroy，不能被全部隐藏的 hide 收尾替换。
@@ -567,40 +638,53 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
 
   /** 放回默认位置：沿主显示器右边排成一列。 */
   function resetLayout() {
-    const area = screen.getPrimaryDisplay().workArea;
+    dragEnd();
+    resizeEnd();
+    const area = primaryDisplay.workArea;
     const placed = [];
     for (const type of CARD_TYPES) {
       const w = wins.get(type);
       if (!usable(w)) continue;
       const collapsed = settings.get().cards[type].collapsed;
       const full = CARD_SIZE[type];
-      const b = defaultSpot({ width: full.width, height: collapsed ? HEADER_HEIGHT : full.height }, placed, area);
+      const { width, height } = project({ x: 0, y: 0, ...full, height: collapsed ? HEADER_HEIGHT : full.height });
+      const b = defaultSpot({ width, height }, placed, area, projection.zoom);
       placed.push(b);
       place(type, b);
-      settings.updateCard(type, { bounds: { ...b, height: full.height } });
+      settings.updateCard(type, { bounds: { ...savedPosition(b), ...full } });
     }
   }
 
-  function rescueDisplay(reapply = false) {
-    const areas = workAreas();
-    if (!areas.length) return;
-    const list = alive();
-    const repair = list.filter(([type, w]) => {
-      const b = boundsOf(type);
-      return reapply || !isOnScreen(b, areas) || !boundsMatch(w, b);
-    });
-    if (!repair.length) return;
+  function syncDisplays() {
+    const next = screen.getAllDisplays();
+    if (!next.length) return;
+    const scaleOf = (d) => d.scaleFactor || 1;
+    const sameArea = (a, b) => ["x", "y", "width", "height"].every((key) => a.workArea[key] === b.workArea[key]);
+    const unchanged = (a, b) => a.id === b.id && scaleOf(a) === scaleOf(b) && sameArea(a, b);
+    const primary = screen.getPrimaryDisplay();
+    if (primaryDisplay?.id === primary.id && displays.length === next.length &&
+      next.every((d) => displays.some((old) => unchanged(d, old)))) return;
+
     dragEnd();
     resizeEnd();
-    for (const [type, w] of repair) {
-      if (!usable(w)) continue;
+    // 远程会话可能先新增虚拟屏、再移除原来的屏幕。基准缩放随卡片布局保留，
+    // 单屏时同时补偿窗口外框和页面缩放，多屏时仍由系统处理各屏的缩放。
+    referenceScale ??= scaleOf(primary);
+    const zoom = process.platform === "win32" && next.length === 1 ? referenceScale / scaleOf(primary) : 1;
+    // 只有主屏保留原样的拔屏才写回位置。切换主屏的临时布局可在切回时恢复。
+    const removed = primaryDisplay && unchanged(primary, primaryDisplay)
+      ? displays.filter((old) => !next.some((d) => d.id === old.id)) : [];
+    projection = { x: primary.workArea.x, y: primary.workArea.y, zoom };
+    displays = next;
+    primaryDisplay = primary;
+    fitLayout(removed);
+  }
+
+  function rescueDisplay(reapply = false) {
+    syncDisplays();
+    for (const [type, w] of alive()) {
       const b = boundsOf(type);
-      if (isOnScreen(b, areas)) place(type, b);
-      else {
-        const spot = defaultSpot({ width: b.width, height: b.height }, [...rects(type).values()], screen.getPrimaryDisplay().workArea);
-        place(type, spot);
-        remember(type);
-      }
+      if (b && !closing.has(type) && !boundsMatch(w, b)) place(type, b);
       if (reapply && w.isVisible()) {
         if (mode() === "desktop" && !attending.has(type)) desktop.attach(w);
         w.setSkipTaskbar(true);
@@ -619,8 +703,8 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
 
   const displayEvents = ["display-added", "display-removed", "display-metrics-changed"];
   const displayChanged = guard(() => {
-    rescueDisplay(true);
     scheduleDisplayRecovery();
+    rescueDisplay(true);
   });
 
   /**
@@ -672,6 +756,7 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
 
   return {
     start() {
+      syncDisplays();
       for (const type of CARD_TYPES) if (settings.get().cards[type].visible) create(type);
       syncTimer();
       syncInputTimer();
@@ -688,7 +773,6 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
       for (const event of displayEvents) screen.removeListener(event, displayChanged);
       // 窗口马上就要一起关了，补间直接停掉，不必再补 hide / destroy
       for (const type of [...fades.keys()]) stopFade(type);
-      for (const [type] of alive()) remember(type);
     },
     /** 改了显示模式后调用。 */
     applyMode() {
@@ -756,7 +840,7 @@ export function createCards({ settings, preload, page, icon, onChange = () => {}
     },
     types: () => alive().map(([type]) => type),
     window: (type) => (usable(wins.get(type)) ? wins.get(type) : null),
-    /** 卡片的逻辑外框，和设置里存的一致。 */
+    /** 卡片在当前工作区的逻辑外框。 */
     bounds: (type) => (usable(wins.get(type)) ? { ...boundsOf(type) } : null),
     send(type, channel, payload) {
       const w = wins.get(type);

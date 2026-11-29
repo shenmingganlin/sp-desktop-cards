@@ -63,3 +63,57 @@ test("N02: display removal rescues a genuinely resized tall card and remembers r
   h.screen.emit("display-metrics-changed");
   assert.deepEqual({ ...h.cards.bounds("today") }, saved, "later display events must not move the rescued card again");
 });
+
+const localArea = { x: 0, y: 0, width: 2048, height: 1248 };
+const remoteArea = { x: 0, y: 0, width: 1700, height: 1000 };
+const focusBounds = { x: 1653, y: 0, width: 395, height: 161 };
+const todayBounds = { x: 1653, y: 165, width: 395, height: 437 };
+
+test("a narrower work area moves the clipped stack together and restores it on return", (t) => {
+  const h = nativeHarness({
+    focus: { visible: true, bounds: focusBounds },
+    today: { visible: true, bounds: todayBounds },
+  }, { areas: [localArea] });
+  t.after(() => h.stop());
+  h.start();
+  h.setAreas([remoteArea]);
+  h.screen.emit("display-metrics-changed");
+  const today = h.cards.window("today");
+  today.setBounds({ x: 900, y: 165, width: 473, height: 524 });
+  today.emit("resize");
+  h.clock.tick(500);
+
+  assert.deepEqual({ ...h.cards.window("focus").getBounds() }, { ...focusBounds, x: 1305 });
+  assert.deepEqual({ ...today.getBounds() }, { ...todayBounds, x: 1305 });
+  assert.deepEqual(h.settings.get().cards.focus.bounds, focusBounds);
+  assert.deepEqual(h.settings.get().cards.today.bounds, todayBounds);
+
+  h.setAreas([localArea]);
+  h.screen.emit("display-metrics-changed");
+  h.clock.tick(500);
+  assert.deepEqual({ ...h.cards.window("focus").getBounds() }, focusBounds);
+  assert.deepEqual({ ...today.getBounds() }, todayBounds);
+});
+
+test("starting on a smaller display fits the folded stack and keeps its expanded dimensions", (t) => {
+  const area = { ...remoteArea, height: 580 };
+  const h = nativeHarness({
+    focus: { visible: true, bounds: focusBounds },
+    today: { visible: true, bounds: todayBounds, collapsed: true },
+  }, { areas: [area] });
+  t.after(() => h.stop());
+  h.start();
+  assert.deepEqual({ ...h.cards.window("focus").getBounds() }, { ...focusBounds, x: 1305 });
+  assert.deepEqual({ ...h.cards.window("today").getBounds() }, { ...todayBounds, x: 1305, height: 34 });
+  assert.deepEqual(h.settings.get().cards.today.bounds, todayBounds);
+
+  h.cards.setCollapsed("today", false);
+  const focus = h.cards.window("focus").getBounds();
+  const today = h.cards.window("today").getBounds();
+  assert.equal(intersection(focus, area), focusBounds.width * focusBounds.height);
+  assert.equal(intersection(today, area), todayBounds.width * todayBounds.height);
+  assert.equal(intersection(focus, today), 0);
+  assert.equal(today.width, todayBounds.width);
+  assert.equal(today.height, todayBounds.height);
+  assert.deepEqual(h.settings.get().cards.today.bounds, todayBounds);
+});

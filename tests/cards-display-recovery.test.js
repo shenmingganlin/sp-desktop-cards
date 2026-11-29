@@ -64,7 +64,7 @@ test("display metrics recovery ends the old resize before placing the card", asy
   assert.ok([...h.clock.tasks.values()].every((task) => !task.repeat), "The old resize interval is cancelled");
 });
 
-test("display metrics changes restore the user's size and position even after late native resize events", async () => {
+test("adding a virtual display before removing the original keeps the card's physical size", async () => {
   const bounds = { x: 112, y: 96, width: 320, height: 132 };
   const h = await cardsHost({ bounds, displays: [primary] });
   const [window] = h.created;
@@ -81,18 +81,76 @@ test("display metrics changes restore the user's size and position even after la
   assert.deepEqual(window.getBounds(), chosen);
   assert.deepEqual({ ...h.data.cards.focus.bounds }, chosen);
 
+  const replacement = { ...remote, id: 3 };
+  h.screen.getAllDisplays = () => [primary, replacement];
+  h.screen.emit("display-added", {}, replacement);
+  await h.clock.advance(200);
+  assert.equal(window.webContents.zoomFactor, 1);
+
   nativeBounds(window, { x: 140, y: 110, width: 600, height: 276 });
-  changeMetrics(h, remote);
+  h.screen.getAllDisplays = () => [replacement];
+  h.screen.emit("display-removed", {}, primary);
   await h.clock.advance(32);
   nativeBounds(window, { x: 124, y: 120, width: 360, height: 166 });
   assert.deepEqual({ ...h.data.cards.focus.bounds }, chosen, "Native events must not overwrite the user's layout");
   await h.clock.advance(1000);
-  assert.deepEqual(window.getBounds(), chosen, "The card is still on-screen, but its native dimensions need to be restored");
+  assert.deepEqual(window.getBounds(), { x: 75, y: 64, width: 267, height: 123 });
+  assert.equal(window.webContents.zoomFactor, 2 / 3);
+
+  cursor = { x: 342, y: 187 };
+  h.cards.resizeStart("focus", "se");
+  cursor = { x: 382, y: 207 };
+  await h.clock.advance(16);
+  h.cards.resizeEnd();
+  const resized = { ...chosen, width: 460, height: 214 };
+  assert.deepEqual({ ...h.data.cards.focus.bounds }, resized);
 
   changeMetrics(h, primary);
   await h.clock.advance(1000);
-  assert.deepEqual(window.getBounds(), chosen);
-  assert.deepEqual({ ...h.data.cards.focus.bounds }, chosen);
+  assert.deepEqual(window.getBounds(), resized);
+  assert.equal(window.webContents.zoomFactor, 1);
+  assert.deepEqual({ ...h.data.cards.focus.bounds }, resized);
+});
+
+test("reopening a card after returning to the reference display clears inherited renderer zoom", async () => {
+  const h = await cardsHost({ displays: [primary] });
+  h.ready(h.created[0]);
+  await h.clock.advance(160);
+
+  changeMetrics(h, remote);
+  const zoom = h.created[0].webContents.zoomFactor;
+  assert.equal(zoom, 2 / 3);
+  h.cards.setVisible("focus", false);
+  await h.clock.advance(160);
+
+  changeMetrics(h, primary);
+  h.cards.setVisible("focus", true);
+  const reopened = h.created[1];
+  reopened.webContents.zoomFactor = zoom; // Electron can reuse zoom for the same page URL.
+  reopened.webContents.emit("did-finish-load");
+
+  assert.equal(reopened.webContents.zoomFactor, 1);
+  assert.deepEqual(reopened.getBounds(), h.data.cards.focus.bounds);
+});
+
+test("a late Windows DPI message recovers a silently changed window after display metrics have settled", async () => {
+  const bounds = { x: 120, y: 90, width: 360, height: 150 };
+  const h = await cardsHost({ bounds, displays: [primary] });
+  const [window] = h.created;
+  h.ready(window);
+  await h.clock.advance(160);
+
+  changeMetrics(h, remote);
+  await h.clock.advance(1000);
+  const projected = { x: 80, y: 60, width: 240, height: 100 };
+  assert.deepEqual(window.getBounds(), projected);
+
+  window.emit(`native:${0x02e0}`); // WM_DPICHANGED arrives before Windows applies the suggested rectangle.
+  window.setBounds({ ...projected, width: 360, height: 150 });
+  await h.clock.advance(200);
+
+  assert.deepEqual(window.getBounds(), projected);
+  assert.deepEqual(h.data.cards.focus.bounds, bounds);
 });
 
 test("display recovery restores a collapsed header without losing its expanded height", async () => {
@@ -107,10 +165,14 @@ test("display recovery restores a collapsed header without losing its expanded h
   nativeBounds(window, { ...collapsed, width: 440, height: 51 });
   changeMetrics(h, remote);
   await h.clock.advance(1000);
-  assert.deepEqual(window.getBounds(), collapsed);
+  assert.deepEqual(window.getBounds(), { x: 51, y: 59, width: 253, height: 23 });
   assert.deepEqual({ ...h.data.cards.focus.bounds }, bounds);
 
   h.cards.setCollapsed("focus", false);
+  assert.deepEqual(window.getBounds(), { x: 51, y: 59, width: 253, height: 117 });
+
+  changeMetrics(h, primary);
+  await h.clock.advance(1000);
   assert.deepEqual(window.getBounds(), bounds);
 });
 
